@@ -52,7 +52,8 @@ fn reproducible_images_and_contents() {
                 .args([GENERATOR, image.to_str().unwrap(), &fat.to_string()])
                 .output()
                 .unwrap();
-            assert!(out.status.success());
+            assert!(out.status.success(), "create_test_disk FAT{fat} {suffix}: {}",
+                    String::from_utf8_lossy(&out.stderr));
             assert_eq!(sha256_hex(&image), expected, "FAT{fat} image {suffix}");
         }
 
