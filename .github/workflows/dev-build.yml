@@ -1,0 +1,151 @@
+# Rolling dev build: on every push to master, build the WASM emulator and native
+# fm1-live / fm1-emu for all platforms, then publish (or update) a v0.0.0 GitHub
+# Release with the artifacts and a commit list since the last real tag.
+
+name: Dev build
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: dev-build
+  cancel-in-progress: true
+
+jobs:
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Rust wasm target
+        run: rustup target add wasm32-unknown-unknown
+
+      - name: Build WASM
+        run: |
+          web/build.sh _wasm
+          ls -la _wasm/fm1_web.wasm
+
+      - name: Package WASM
+        run: |
+          tar czf fm1-web-wasm.tar.gz -C _wasm fm1_web.wasm
+          ls -la fm1-web-wasm.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm
+          path: fm1-web-wasm.tar.gz
+
+  native:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-universal
+            build: |
+              rustup target add aarch64-apple-darwin x86_64-apple-darwin
+              cargo build --release --locked -p fm1-live -p fm1-emu --target aarch64-apple-darwin --target x86_64-apple-darwin
+              tools/package_apps.sh macos-universal
+            artifact: target/release-apps/*.tar.gz
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+            build: |
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq libasound2-dev libx11-dev libxkbcommon-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+              cargo build --release --locked -p fm1-live -p fm1-emu
+              tools/package_apps.sh linux-x86_64
+            artifact: target/release-apps/*.tar.gz
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+            build: |
+              command -v cargo || { curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq libasound2-dev libx11-dev libxkbcommon-dev libxcursor-dev libxrandr-dev libxi-dev pkg-config
+              cargo build --release --locked -p fm1-live -p fm1-emu
+              tools/package_apps.sh linux-arm64
+            artifact: target/release-apps/*.tar.gz
+          - runner: windows-latest
+            platform: windows-x86_64
+            build: |
+              cargo build --release --locked -p fm1-live -p fm1-emu
+              tools/package_apps.sh windows-x86_64
+            artifact: target/release-apps/*.zip
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+
+      - name: Build and package
+        run: ${{ matrix.build }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: ${{ matrix.artifact }}
+
+  release:
+    needs: [wasm, native]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release
+          find dist -type f \( -name '*.tar.gz' -o -name '*.zip' \) -exec cp {} release/ \;
+          ls -la release/
+
+      - name: Release notes
+        run: |
+          last_tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || echo "")
+          {
+            echo "Rolling dev build from \`$(git rev-parse --short HEAD)\` ($(date -u +%Y-%m-%d %H:%M UTC))"
+            echo ""
+            echo "**This is an automated dev build, not a stable release.**"
+            echo ""
+            if [ -n "$last_tag" ]; then
+              echo "### Commits since $last_tag"
+              echo ""
+              git log "$last_tag"..HEAD --oneline --no-merges | sed 's/^/- /'
+            else
+              echo "### Recent commits"
+              echo ""
+              git log --oneline --no-merges -20 | sed 's/^/- /'
+            fi
+          } > notes.md
+          cat notes.md
+
+      - name: Create or update v0.0.0 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete v0.0.0 --yes 2>/dev/null || true
+          git tag -f v0.0.0
+          git push -f origin v0.0.0
+          gh release create v0.0.0 release/* \
+            --title "Dev build" \
+            --notes-file notes.md \
+            --prerelease
