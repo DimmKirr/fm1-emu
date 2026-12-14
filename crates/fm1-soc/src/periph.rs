@@ -43,7 +43,7 @@
 //!   of Action::KeyVel) lands in 1.5 ms at a force of 0.33 + 0.67 vel / 127 (the pill: 100 ohm at
 //!   1, ~3k at 0.33: the lightest press that seats, below CS-1's PRESS pulled up, ~990 driven)
 //!   and stays there; Action::Pressure presses a held key to another velocity's force over 20 ms;
-//!   a release lifts it in 8 ms. A count of noise. The digital scan still sees the key as
+//!   a release lifts it in 8 ms. A count of noise (none with FM1_ADC_QUIET). The digital scan still sees the key as
 //!   pressed from Action::Key to its release. A row that is neither pulled up nor driven reads
 //!   adc_value as before.
 
@@ -209,6 +209,8 @@ pub struct Periph {
     pub skipped: u64,
     // TIMER4
     t4_con: u32,
+    /// TIMER4's period word (0x10808): kept so it reads back; the count runs free whatever it is
+    t4_prd: u32,
     t4_base: u64,
     // TIMER5
     t5_con: u32,
@@ -304,6 +306,10 @@ pub struct Periph {
     pa_hd0: u32,
     pa_hd: u32,
     adc_noise: u32,
+    /// FM1_ADC_QUIET: the pills read without the count of noise, so a held key's pressure is steady and
+    /// a firmware reads the same whenever it looks (golden traces that a change of the firmware's timing
+    /// must not move)
+    adc_quiet: bool,
     enc_state: [u8; 8],
     enc_pending: [i32; 8],
     enc_next: [u64; 8],
@@ -391,6 +397,7 @@ impl Default for Periph {
             skipped: 0,
             room_cap: u64::MAX,
             t4_con: 0,
+            t4_prd: 0,
             t4_base: 0,
             t5_con: 0,
             t5_prd: 0,
@@ -454,6 +461,7 @@ impl Default for Periph {
             pa_hd0: 0,
             pa_hd: 0,
             adc_noise: 1,
+            adc_quiet: std::env::var_os("FM1_ADC_QUIET").is_some(),
             enc_state: [0; 8],
             enc_pending: [0; 8],
             enc_next: [0; 8],
@@ -1010,6 +1018,7 @@ impl Periph {
     pub fn read(&mut self, addr: u32) -> Option<u32> {
         Some(match addr {
             0x10800 => self.t4_con,
+            0x10808 => self.t4_prd,
             0x10804 => self.read_t4_count(),
             0x10400 | 0x10500 | 0x10600 | 0x10700 => {
                 let t = &self.tmr[((addr - 0x10400) >> 8) as usize];
@@ -1102,7 +1111,7 @@ impl Periph {
                 self.t4_con = v & !0x4000;
             }
             0x10804 => self.t4_base = self.cycles,
-            0x10808 => {}
+            0x10808 => self.t4_prd = v,
             0x10900 => {
                 if v & 0x4000 != 0 {
                     self.t5_pending = false;
@@ -1472,7 +1481,7 @@ impl Periph {
             }
         }
         self.adc_noise = self.adc_noise.wrapping_mul(1_103_515_245).wrapping_add(12345);
-        let n = ((self.adc_noise >> 16) % 3) as f32 - 1.0;
+        let n = if self.adc_quiet { 0.0 } else { ((self.adc_noise >> 16) % 3) as f32 - 1.0 };
         Some((v + if v < 1023.0 { n } else { 0.0 }).round().clamp(0.0, 1023.0) as u16)
     }
 

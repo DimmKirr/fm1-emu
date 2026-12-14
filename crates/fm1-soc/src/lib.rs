@@ -280,7 +280,8 @@ pub struct Soc {
     /// bit 18, as the SDK's `debug_msg_clear()` does (pi32v2-isa hw/fm1-2026-11-15-excprobe, groups 6 and 8 to 11: a fresh address, rewritten limits,
     /// windows opened and narrowed again, DBG_CON bit 17 alone: all quiet).
     pub pc_guard_spent: bool,
-    /// EMU_MSG's causes (0x1EEF0D4, write 1 to clear): bit 0 a misaligned access (`strict_align`)
+    /// EMU_MSG's causes (0x1EEF0D4, write 1 to clear): bit 0 a misaligned access (`strict_align`),
+    /// bit 1 an illegal instruction (`Bus::illegal`)
     pub emu_cause: u32,
     /// The FM-1's LCD transfers take their time on the wire, as the SMK-37's (SPI1 at 60 MHz /
     /// (BAUD + 1): Felucca's and Dinghy's BAUD 4 is 12 MHz, a whole 240 x 240 frame ~77 ms). A
@@ -605,6 +606,11 @@ impl Soc {
         soc.sfr_set(PLL0_CON1, PLL0_BOOT.1);
         // Both PC limit windows as an FM-1 starts them, 0..0x07FFFFFF (pi32v2-isa
         // hw/fm1-2026-11-15-excprobe, group 6, read from a RAM app the ROM started)
+        // Core 1 as either loader hands it over, M-VAVE's and m-bootloader's alike: held in reset,
+        // C1_CON (0x1EEE004) bit 1 set and bit 3 (run) clear. A firmware that checks the core is
+        // held before it touches its stack (JamesOS 1.0: `(C1_CON & 0xA) == 2`, else it stops)
+        // read 0 here and never started. `take_boot` keeps it for a reset.
+        soc.sfr_set(0x1eee004, 2);
         soc.sfr_set(0x1eee380, 0x07ff_ffff);
         soc.sfr_set(0x1eee388, 0x07ff_ffff);
         soc
@@ -682,6 +688,7 @@ impl Soc {
         }
         self.sfc_reread();
         self.loop_skip.next_try = 0;
+        self.loop_skip.passed = None;
         self.boot = Some(boot);
     }
 
@@ -1244,6 +1251,20 @@ impl Bus for Soc {
     }
     fn service(&mut self) {
         self.periph.next_due = 0;
+    }
+
+    /// A word an FM-1 raises the illegal-instruction exception on (fm1-isa's `illegal` classes:
+    /// pi32v2-isa hw/fm1-2026-11-15-excprobe, group 14): EMU_MSG bit 1 and the CPU exception, as
+    /// for a misaligned access (`misaligned`). Not modelled: how late the chip takes it (a
+    /// misaligned access's comes some 7 instructions on), and what a firmware that has not
+    /// enabled the exception sees (here the cause is set and the run goes on).
+    fn illegal(&mut self, _core: u32) -> bool {
+        if std::env::var_os("FM1_STRICT_LOG").is_some() {
+            eprintln!("illegal instruction");
+        }
+        self.emu_cause |= 2;
+        self.raise_exception();
+        true
     }
 
     fn idle(&mut self, core: u32) {
@@ -1835,6 +1856,23 @@ pub fn write_boot_info(soc: &mut Soc, at: u32, flash: &[u8]) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_1_starts_held_and_timer4_keeps_its_period() {
+        // what JamesOS 1.0 checks before anything else: core 1 held in reset (C1_CON bit 1, not
+        // bit 3), and later TIMER4 as it set it, `T4_CON & 0xff == 9` and T4_PRD 0xFFFFFFFF
+        let mut soc = Soc::new(1 << 20, vec![0; 0x1000]);
+        assert_eq!(soc.read32(0x1eee004) & 0xa, 2, "core 1 held at start");
+        // a pause and a resume of core 1 (bits 2 and 3 as pulses) leave the held bit as written
+        soc.write32(0x1eee004, 2 | 4);
+        assert_eq!(soc.read32(0x1eee004) & 0x12, 0x12, "paused, still held");
+        soc.write32(0x10800, 0);
+        soc.write32(0x10808, 0xffff_ffff);
+        soc.write32(0x10804, 0);
+        soc.write32(0x10800, (2 << 2) | 1 | (1 << 14));
+        assert_eq!(soc.read32(0x10800) & 0xff, 9);
+        assert_eq!(soc.read32(0x10808), 0xffff_ffff, "the period reads back");
+    }
 
     #[test]
     fn core_1_polling_timer4_does_not_move_the_clock() {

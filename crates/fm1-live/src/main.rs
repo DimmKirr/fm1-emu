@@ -1362,6 +1362,7 @@ fn shot(o: &Opts, ms: u64, theme: &'static panel::Theme) {
         println!("SMK-37 pads ({} frames): {}", p.pad_frames, pads.join(" "));
     }
     let lit: Vec<usize> = (0..41).filter(|&i| leds[i] > 0.01).collect();
+    let glow: Vec<usize> = (0..41).filter(|&i| leds[i] > 0.0 && leds[i] <= 0.01).collect();
     let panel_path = if o.lcd_only { "work/lcd.ppm" } else { "work/panel.ppm" };
     let panel_res = if o.lcd_only {
         write_lcd(&m.soc.lcd.fb, panel_path)
@@ -1373,7 +1374,7 @@ fn shot(o: &Opts, ms: u64, theme: &'static panel::Theme) {
             let a = &m.soc.periph.audio;
             let tail = &a[a.len().saturating_sub(44_100)..];
             let peak = tail.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-            println!("{panel_path} at {} ms; LEDs lit: {lit:?}; audio peak over the last 0.5 s: {peak}", m.soc.periph.ms())
+            println!("{panel_path} at {} ms; LEDs lit: {lit:?}, glowing: {glow:?}; audio peak over the last 0.5 s: {peak}", m.soc.periph.ms())
         }
         Err(e) => eprintln!("{panel_path}: {e}"),
     }
@@ -1738,6 +1739,8 @@ env: FM1_BENCH_KEYS='T:PLAY,T:PLAY^,T:C4@100,T:e0:+3,T:pot:512,T:mHEX'  scripted
      FM1_USB_SIE_NS=N      --usb: each SIE register access takes N ns (default 1000)
      FM1_USB_WAV=FILE      --usb, --bench / --shot: record the USB audio as a computer would (s16le, no header);
                            FM1_USB_RATE=HZ asks for that rate if the device lists it (default 44100)
+     FM1_ADC_QUIET=1       the keys' pills read without their count of noise: a held key's pressure is steady
+                           (runs that must not depend on when the firmware reads it)
      FM1_LCD_TIMED=1       the LCD's transfers take their time at the SPI clock, as on an FM-1 (a 240 x 240
                            frame ~77 ms at 12 MHz; by default they finish at once). On with FM1_STRICT too;
                            FM1_LCD_INSTANT=1 turns it off again
