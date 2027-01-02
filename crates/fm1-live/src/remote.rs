@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use fm1_core::Bus;
 use fm1_soc::{smk, Action, Board};
 use serde_json::{json, Value};
 use tungstenite::protocol::{Role, WebSocketConfig};
@@ -392,6 +393,23 @@ fn call(link: &Link, method: &str, p: &Value) -> Result<Value, No> {
             }
             None => Err(No::Refused("FM1.quit ends a --headless run; this one has a window: close it".into())),
         },
+        "FM1.readMemory" => {
+            let addr = match p.get("address") {
+                Some(Value::String(s)) => u32::from_str_radix(s.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                    .map_err(|_| No::Params("address: a hex string like \"0x01C00000\"".into()))?,
+                Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| No::Params("address: a hex string or integer".into()))?,
+                None => return Err(No::Params("address is required".into())),
+            };
+            let count = int(p, "count", 1, 8192)? as u32;
+            let bytes = link.ask(move |m| {
+                (0..count).map(|i| m.soc.read8(addr.wrapping_add(i))).collect::<Vec<u8>>()
+            }).ok_or_else(halted)?;
+            Ok(json!({
+                "address": format!("0x{:08X}", addr),
+                "data": base64_encode(&bytes)
+            }))
+        }
         _ => Err(No::Method),
     }
 }
@@ -746,6 +764,12 @@ mod tests {
         assert!(params("FM1.sendMidi", json!({"data": "90 3c 64"})));
         assert!(params("FM1.getLcd", json!({"w": 100000, "h": 100000})));
         assert!(params("FM1.lcdHash", json!({"x": 240})));
+        assert!(params("FM1.readMemory", json!({})), "no address");
+        assert!(params("FM1.readMemory", json!({"address": "0x01C00000"})), "no count");
+        assert!(params("FM1.readMemory", json!({"address": "0x01C00000", "count": 0})), "count too low");
+        assert!(params("FM1.readMemory", json!({"address": "0x01C00000", "count": 8193})), "count too high");
+        assert!(params("FM1.readMemory", json!({"address": "not_hex", "count": 16})), "bad hex");
+        assert!(params("FM1.readMemory", json!({"address": true, "count": 16})), "bool address");
         assert_eq!(call(&link, "FM1.nothing", &json!({})), Err(No::Method));
         // a run with a window is closed by its user
         assert!(matches!(call(&link, "FM1.quit", &json!({})), Err(No::Refused(_))));
@@ -766,6 +790,7 @@ mod tests {
         assert_eq!(call(&link, "FM1.getEngineState", &json!({})), Ok(json!({"halted": true})));
         assert_eq!(call(&link, "FM1.lcdRevision", &json!({})), Err(No::Halted("halted: at 0x1234".into())));
         assert_eq!(call(&link, "FM1.pressButton", &json!({"id": 12})), Err(No::Halted("halted: at 0x1234".into())));
+        assert_eq!(call(&link, "FM1.readMemory", &json!({"address": "0x01C00000", "count": 16})), Err(No::Halted("halted: at 0x1234".into())));
         // the LEDs are the last the window drew
         assert_eq!(call(&link, "FM1.getLeds", &json!({})).unwrap()["leds"].as_array().unwrap().len(), 41);
         assert_eq!(call(&halted_link(Board::Smk37), "FM1.getLeds", &json!({})).unwrap()["leds"].as_array().unwrap().len(), smk::NLED);
