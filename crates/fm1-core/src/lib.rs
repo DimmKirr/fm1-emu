@@ -7146,11 +7146,11 @@ mod tests {
     #[cfg(native_jit)]
     impl Bus for Clocked {
         fn read8(&mut self, a: u32) -> u8 { self.r8(a) }
-        fn read16(&mut self, a: u32) -> u16 { let a = a & !1; u16::from_le_bytes([self.r8(a), self.r8(a + 1)]) }
-        fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes([self.r8(a), self.r8(a + 1), self.r8(a + 2), self.r8(a + 3)]) }
+        fn read16(&mut self, a: u32) -> u16 { let a = a & !1; u16::from_le_bytes([self.r8(a), self.r8(a.wrapping_add(1))]) }
+        fn read32(&mut self, a: u32) -> u32 { u32::from_le_bytes([self.r8(a), self.r8(a.wrapping_add(1)), self.r8(a.wrapping_add(2)), self.r8(a.wrapping_add(3))]) }
         fn write8(&mut self, a: u32, v: u8) { self.w8(a, v) }
-        fn write16(&mut self, a: u32, v: u16) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a + i as u32, b) } }
-        fn write32(&mut self, a: u32, v: u32) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a + i as u32, b) } }
+        fn write16(&mut self, a: u32, v: u16) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a.wrapping_add(i as u32), b) } }
+        fn write32(&mut self, a: u32, v: u32) { for (i, b) in v.to_le_bytes().into_iter().enumerate() { self.w8(a.wrapping_add(i as u32), b) } }
         fn tick(&mut self) -> bool { self.cycles += 1; self.cycles >= self.next_due }
         fn irq_pending(&self) -> bool { self.irq }
         fn tick_room(&self) -> u64 { self.next_due.saturating_sub(self.cycles + 1) }
