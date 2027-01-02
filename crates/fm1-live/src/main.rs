@@ -11,14 +11,15 @@
 //! streamed to the default audio device. The window is the FM-1's front
 //! panel (panel.rs): click or drag across the keys (lower on a key = harder: the velocity
 //! its pill lands at; dragging down on a held key = pressing it harder), click buttons, drag a
-//! knob up/down or scroll over it; MASTER is the volume pot. Button and key
-//! LEDs follow the firmware's LED lines.
+//! knob up/down or scroll over it; MASTER is the volume pot. Shift + click leaves a key or a button
+//! held, for a chord or a firmware's two-button gesture; a click on it, or Esc, lets it go. Button
+//! and key LEDs follow the firmware's LED lines.
 //!
 //! Keyboard: A W S E D F T G Y H U J K O L P ; ' = C4..F5 (piano layout),
 //! Z / X = OCT- / OCT+, Space = PLAY, Shift+Space = REC (not a key among the notes, where a slip
-//! would start a recording), 1..0 = FX SCL ENV LFO EDIT
+//! would start a recording), 1..0 = FX SEL ENV LFO EDIT
 //! GLO HOME SAVE ARP SEQ, Left/Right = SELECT, Up/Down = PRESETS,
-//! , / . = ALGORITHM, Esc quits.
+//! , / . = ALGORITHM, Esc quits (with something left held by Shift + click: lets it go).
 //!
 //! MIDI: every MIDI input of this computer plays the synth through its MIDI IN jack
 //! (`--midi none` turns that off, `--midi NAME` takes the inputs whose name contains NAME);
@@ -2166,6 +2167,7 @@ fn main() {
     let mut fit = fit::Fit::new(W, H);
     let base = panel::base(theme);
     let mut buf = vec![0u32; W * H];
+    let mut drawn = panel::Drawn::default();
     let mut fb = Vec::new();
     let mut down = [false; 41];
     let mut enc_clicks = [0i32; 7];
@@ -2187,7 +2189,7 @@ fn main() {
         *note_at = Instant::now();
     };
     let mut space_rec = false;
-    eprintln!("mouse: click/drag the keys (lower = harder; drag down on a held key = aftertouch), click buttons, drag or scroll the knobs (MASTER = volume)");
+    eprintln!("mouse: click/drag the keys (lower = harder; drag down on a held key = aftertouch), click buttons, drag or scroll the knobs (MASTER = volume); Shift + click leaves a key or button held, a click on it or Esc lets it go");
     eprintln!("keys: A W S E D F T G Y H U J K O L P ; ' = C4..F5, Z/X OCT, Space PLAY, Shift+Space REC, 1..0 buttons, arrows and , . for SELECT/PRESETS/ALGORITHM; F3 records a WAV (to Music/fm1-emu); F4 another firmware; Esc quits");
     if control.on {
         eprintln!("controller: right-click a control, then move or press one of yours (MIDI learn; right-click again cancels, Delete unbinds); F1 labels, F2 keys: panel / MIDI / auto");
@@ -2195,7 +2197,8 @@ fn main() {
 
     // F4 picked another firmware: what to start once this run has ended
     let mut next: Option<Vec<String>> = None;
-    while win.is_open() && !win.is_key_down(Key::Escape) && next.is_none() {
+    let mut stuck = Stuck::<41>::new();
+    while win.is_open() && !stuck.esc(win.is_key_down(Key::Escape)) && next.is_none() {
         let turn = |i: usize, clicks: i32, enc_clicks: &mut [i32; 7], turning: &mut [u32; 8]| {
             enc_clicks[i] += clicks;
             turning[i] = 10;
@@ -2213,6 +2216,11 @@ fn main() {
                 if let Some(Ctl::Key(k)) = grab {
                     mouse_vel = panel::key_vel(k, my);
                 }
+                if let Some(Ctl::Key(id) | Ctl::Btn(id)) = grab {
+                    if !stuck.press(id, shift_down(&win)) {
+                        grab = None;
+                    }
+                }
             } else if pressed {
                 match grab {
                     // glissando: the held note follows the pointer across keys; on the same key,
@@ -2221,8 +2229,10 @@ fn main() {
                         if let Some(Ctl::Key(k)) = panel::hit(mx, my) {
                             let v = panel::key_vel(k, my);
                             if k != k0 {
-                                grab = Some(Ctl::Key(k));
-                                mouse_vel = v;
+                                if !stuck.stays {
+                                    grab = Some(Ctl::Key(k));
+                                    mouse_vel = v;
+                                }
                             } else if v.abs_diff(mouse_vel) >= 4 {
                                 mouse_vel = v;
                                 let _ = tx.send(Action::Pressure { id: k, vel: v });
@@ -2364,10 +2374,10 @@ fn main() {
         }
 
         // ---- held keys and buttons: computer keyboard + mouse
-        let mut want = [false; 41];
+        let mut want = stuck.held;
         // Space is REC when Shift was held as it went down, until it comes up (Shift let go first or not)
         if win.is_key_pressed(Key::Space, KeyRepeat::No) {
-            space_rec = win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift);
+            space_rec = shift_down(&win);
         }
         let shift = space_rec;
         for k in win.get_keys() {
@@ -2419,14 +2429,17 @@ fn main() {
                 shown_down[i] |= midi_down[i];
             }
             let st = panel::State { lcd: &fb, enc_clicks: &enc_clicks, pot, down: &shown_down, leds: &lit, turning: &turning };
-            panel::draw(&mut buf, &base, &st, theme);
-        }
-        if labels && control.on {
-            control.draw_labels(&mut buf);
-        }
-        if let Some(w) = recorder.lock().unwrap().as_ref() {
-            let s = w.frames / 44_100;
-            panel::text(&mut buf, (W - 90) as f32, 12.0, &format!("REC {}:{:02}", s / 60, s % 60), 2, 0xff5050);
+            let tags = (labels && control.on).then(|| control.labels_shown());
+            let rec = recorder.lock().unwrap().as_ref().map(|w| w.frames / 44_100);
+            if st.changed(&mut drawn, (tags, rec)) {
+                panel::draw(&mut buf, &base, &st, theme);
+                if tags.is_some() {
+                    control.draw_labels(&mut buf);
+                }
+                if let Some(s) = rec {
+                    panel::text(&mut buf, (W - 90) as f32, 12.0, &format!("REC {}:{:02}", s / 60, s % 60), 2, 0xff5050);
+                }
+            }
         }
         let (ww, wh) = if cfg!(windows) { win.get_size() } else { (W, H) };
         let (frame, fw, fh) = fit.frame(&buf, ww, wh);
@@ -2486,6 +2499,59 @@ fn toggle_record(rec: &Mutex<Option<wav::Wav>>, name: &str) {
     }
 }
 
+/// The keys and buttons (by their matrix ids) a Shift + click left held, as on the page: the mouse is
+/// one pointer, and a chord or a firmware's gesture (one button held while another is pressed) needs
+/// more. A click on one lets it go and presses nothing; Esc lets all of them go.
+struct Stuck<const N: usize> {
+    held: [bool; N],
+    /// The press the mouse is in now leaves its key held: it stays on that key (no glissando)
+    stays: bool,
+    esc: bool,
+}
+
+impl<const N: usize> Stuck<N> {
+    fn new() -> Self {
+        Self { held: [false; N], stays: false, esc: false }
+    }
+
+    /// The mouse goes down on `id`, with Shift or without: whether that presses it.
+    fn press(&mut self, id: u8, shift: bool) -> bool {
+        let held = &mut self.held[id as usize];
+        let was = *held;
+        *held = shift && !was;
+        self.stays = *held;
+        !was
+    }
+
+    /// Esc is down or up, once a frame: whether to quit. With something held it lets go of that
+    /// instead, and quits when it is pressed again.
+    fn esc(&mut self, down: bool) -> bool {
+        let pressed = down && !self.esc;
+        self.esc = down;
+        pressed && !std::mem::replace(&mut self.held, [false; N]).contains(&true)
+    }
+}
+
+/// Shift, as it is now. minifb hears of it only as it goes down or up with this window in front: held
+/// while another program was there (Shift, then the click that brings this one up) it stays unknown,
+/// so on a Mac the system is asked as well.
+fn shift_down(win: &Window) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            fn CGEventSourceFlagsState(state: i32) -> u64;
+        }
+        const SESSION: i32 = 0; // kCGEventSourceStateCombinedSessionState
+        const SHIFT: u64 = 1 << 17; // kCGEventFlagMaskShift
+        // SAFETY: takes a constant and gives back the modifier bits; needs no permission and keeps nothing
+        if unsafe { CGEventSourceFlagsState(SESSION) } & SHIFT != 0 {
+            return true;
+        }
+    }
+    win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift)
+}
+
 /// The mouse in the window, clamped to it. Not minifb's MouseMode::Clamp: in 0.28 it panics on a
 /// window of no size (minimized: `width - 1` is negative, and f32::clamp asserts min <= max).
 fn mouse_pos(win: &Window) -> Option<(f32, f32)> {
@@ -2507,6 +2573,7 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
     win.set_target_fps(60);
     let base = panel_smk::base();
     let mut buf = vec![0u32; w * h];
+    let mut drawn = panel::Drawn::default();
     let mut fb = Vec::new();
     let btn0 = fm1_soc::smk::BTN0;
     let (mut down, mut enc_clicks, mut turning) = ([false; 64], [0i32; 8], [0u32; 8]);
@@ -2529,8 +2596,9 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
     let (mut grab, mut was_pressed, mut last_y, mut drag_acc, mut scroll_acc) = (None, false, 0f32, 0f32, [0f32; 8]);
     let mut last_title = Instant::now();
     let mut space_rec = false;
-    eprintln!("SMK-37: click the keys (lower = harder), pads, buttons; drag faders, wheels, knobs. A..' C4..F5, Z/X OCTAVE, Space SEQ PLAY, Shift+Space SEQ REC, 1..8 pads, arrows K1/K2; Esc quits");
-    while win.is_open() && !win.is_key_down(Key::Escape) {
+    eprintln!("SMK-37: click the keys (lower = harder), pads, buttons; drag faders, wheels, knobs; Shift + click leaves a key or button held, a click on it or Esc lets it go. A..' C4..F5, Z/X OCTAVE, Space SEQ PLAY, Shift+Space SEQ REC, 1..8 pads, arrows K1/K2; Esc quits");
+    let mut stuck = Stuck::<64>::new();
+    while win.is_open() && !stuck.esc(win.is_key_down(Key::Escape)) {
         let pressed = win.get_mouse_down(MouseButton::Left);
         if let Some((mx, my)) = mouse_pos(&win) {
             // (the window may be resized: back to panel coordinates)
@@ -2540,6 +2608,11 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
                 grab = panel_smk::hit(mx, my);
                 last_y = my;
                 drag_acc = 0.0;
+                if let Some(S::Key(id, _) | S::Btn(id)) = grab {
+                    if !stuck.press(id, shift_down(&win)) {
+                        grab = None;
+                    }
+                }
                 match grab {
                     Some(S::Key(_, f)) => { let _ = tx.send(vel(f)); }
                     Some(S::Pad(p)) => set_analog(&mut analog, p, 700),
@@ -2550,7 +2623,7 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
                 match grab {
                     Some(S::Key(k, _)) => {
                         if let Some(S::Key(k2, f)) = panel_smk::hit(mx, my) {
-                            if k2 != k {
+                            if k2 != k && !stuck.stays {
                                 let _ = tx.send(vel(f));
                                 grab = Some(S::Key(k2, f));
                             }
@@ -2587,11 +2660,11 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
         was_pressed = pressed;
 
         // held keys and buttons: the computer keyboard (as on the page) and the mouse
-        let mut want = [false; 64];
+        let mut want = stuck.held;
         let mut pad_keys = [false; 8];
         // Space is REC when Shift was held as it went down, until it comes up (Shift let go first or not)
         if win.is_key_pressed(Key::Space, KeyRepeat::No) {
-            space_rec = win.is_key_down(Key::LeftShift) || win.is_key_down(Key::RightShift);
+            space_rec = shift_down(&win);
         }
         let shift = space_rec;
         for k in win.get_keys() {
@@ -2655,7 +2728,9 @@ fn window_smk(o: &Opts, tx: &mpsc::Sender<Action>, lcd: &Mutex<Vec<u16>>, leds: 
                 pitch: analog[ANALOG_PITCH as usize],
                 modw: analog[ANALOG_MOD as usize],
             };
-            panel_smk::draw(&mut buf, &base, &st);
+            if st.changed(&mut drawn, ()) {
+                panel_smk::draw(&mut buf, &base, &st);
+            }
         }
         if win.update_with_buffer(&buf, w, h).is_err() {
             break;
@@ -2680,6 +2755,34 @@ mod tests {
             seen.push(t.ms);
         }
         seen
+    }
+
+    #[test]
+    fn shift_click_leaves_held_until_a_click_or_esc() {
+        let mut s = Stuck::<41>::new();
+        // a plain click presses and leaves nothing
+        assert!(s.press(20, false) && !s.stays && !s.held.contains(&true));
+        // two with Shift: both held, each press staying on its key
+        assert!(s.press(20, true) && s.stays);
+        assert!(s.press(3, true) && s.stays);
+        // a plain click on another presses that one, and the two stay
+        assert!(s.press(22, false) && !s.stays);
+        assert!(s.held[20] && s.held[3] && !s.held[22]);
+        // a click on a held one lets it go and presses nothing, with Shift or without
+        assert!(!s.press(20, false) && !s.held[20]);
+        assert!(!s.press(3, true) && !s.held[3] && !s.stays);
+    }
+
+    #[test]
+    fn esc_lets_go_first_and_quits_when_nothing_is_held() {
+        let mut s = Stuck::<41>::new();
+        s.press(20, true);
+        assert!(!s.esc(false));
+        assert!(!s.esc(true) && !s.held.contains(&true)); // lets go
+        assert!(!s.esc(true)); // still down, frames later: does not quit
+        assert!(!s.esc(false));
+        assert!(s.esc(true)); // pressed again: quits
+        assert!(Stuck::<41>::new().esc(true));
     }
 
     #[test]
